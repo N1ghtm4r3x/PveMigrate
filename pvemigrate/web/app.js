@@ -89,6 +89,9 @@ const state = {
   targetBridge: "",
   startAfter: true,
   deleteSource: false,
+  removeRootOnly: false,
+  targetRestoreUsername: "root@pam",
+  targetRestorePassword: "",
   preflight: null,
   preflightLoading: false,
   preflightError: null,
@@ -135,6 +138,11 @@ const dom = {
   bridgeHint: qs('[data-el="bridge-hint"]'),
   startAfter: qs('[data-el="start-after"]'),
   deleteSource: qs('[data-el="delete-source"]'),
+  removeRootOnlyRow: qs('[data-el="remove-root-only-row"]'),
+  removeRootOnly: qs('[data-el="remove-root-only"]'),
+  restoreAuthRow: qs('[data-el="restore-auth-row"]'),
+  restoreUsername: qs('[data-el="restore-username"]'),
+  restorePassword: qs('[data-el="restore-password"]'),
   preflightState: qs('[data-el="preflight-state"]'),
   preflightBody: qs('[data-el="preflight-body"]'),
   actionNote: qs('[data-el="action-note"]'),
@@ -478,6 +486,9 @@ function resetMoveState() {
   state.targetBridge = "";
   state.startAfter = true;
   state.deleteSource = false;
+  state.removeRootOnly = false;
+  state.targetRestoreUsername = "root@pam";
+  state.targetRestorePassword = "";
   state.preflight = null;
   state.preflightError = null;
   state.preflightLoading = false;
@@ -492,6 +503,9 @@ function resetMoveState() {
   clearTimeout(state.jobTimer);
   state.jobTimer = null;
   if (dom.deleteSource) dom.deleteSource.checked = false;
+  if (dom.removeRootOnly) dom.removeRootOnly.checked = false;
+  if (dom.restoreUsername) dom.restoreUsername.value = "root@pam";
+  if (dom.restorePassword) dom.restorePassword.value = "";
 }
 
 function goToConnect() {
@@ -521,9 +535,14 @@ function goToSelect() {
 
 function buildMoveRequest() {
   const guest = state.selectedGuest;
+  const targetConfig = { ...state.sides.target.config };
+  if (state.removeRootOnly) {
+    targetConfig.restore_username = state.targetRestoreUsername.trim();
+    targetConfig.restore_password = state.targetRestorePassword;
+  }
   return {
     source: state.sides.source.config,
-    target: state.sides.target.config,
+    target: targetConfig,
     guest: { vmid: guest.vmid, type: guest.type },
     target_node: state.targetNode,
     target_vmid: Number(state.targetVmid),
@@ -531,6 +550,7 @@ function buildMoveRequest() {
     target_bridge: state.targetBridge,
     start_after: state.startAfter,
     delete_source: state.deleteSource,
+    remove_root_only: state.removeRootOnly,
   };
 }
 
@@ -904,6 +924,12 @@ function selectGuest(guest) {
   state.targetBridge = "";
   state.deleteSource = false;
   dom.deleteSource.checked = false;
+  state.removeRootOnly = false;
+  state.targetRestoreUsername = "root@pam";
+  state.targetRestorePassword = "";
+  dom.removeRootOnly.checked = false;
+  dom.restoreUsername.value = "root@pam";
+  dom.restorePassword.value = "";
   state.preflight = null;
   state.preflightError = null;
   state.vmidError = false;
@@ -1043,6 +1069,17 @@ function renderSelect() {
   renderConflict();
   dom.startAfter.checked = state.startAfter;
   dom.deleteSource.checked = state.deleteSource;
+  const rootOnly = !!(plan && Array.isArray(plan.root_only) && plan.root_only.length);
+  const showRemove = !!(hasGuest && (rootOnly || state.removeRootOnly));
+  dom.removeRootOnlyRow.hidden = !showRemove;
+  dom.removeRootOnly.checked = state.removeRootOnly;
+  dom.restoreAuthRow.hidden = !(showRemove && state.removeRootOnly);
+  if (dom.restoreUsername.value !== state.targetRestoreUsername) {
+    dom.restoreUsername.value = state.targetRestoreUsername;
+  }
+  if (dom.restorePassword.value !== state.targetRestorePassword) {
+    dom.restorePassword.value = state.targetRestorePassword;
+  }
   renderPreflight();
   updateActionButton();
 }
@@ -1072,9 +1109,17 @@ function openConfirmModal() {
   const srcNode = plan.source.node;
   const tgtNode = state.targetNode;
   const tgtVmid = state.targetVmid;
+  const removeRootOnly = !!(plan.effective && plan.effective.remove_root_only);
   const items = [];
 
-  if (guest.status === "running" && state.startAfter && guest.type === "qemu") {
+  if (removeRootOnly) {
+    if (guest.status === "running") {
+      items.push({ text: `${kind} ${guest.vmid}${namePart} will be shut down gracefully on ${srcNode} so PveMigrate can remove its restricted settings.` });
+    } else {
+      items.push({ text: `${kind} ${guest.vmid}${namePart} is already stopped on ${srcNode}.` });
+    }
+    items.push({ text: "PveMigrate removes the settings that need root@pam, migrates the guest offline, then restores the settings on the target before it starts." });
+  } else if (guest.status === "running" && state.startAfter && guest.type === "qemu") {
     items.push({ text: `${kind} ${guest.vmid}${namePart} will migrate live to ${tgtNode}. It keeps running during the move with little or no downtime.` });
   } else if (guest.status === "running" && state.startAfter) {
     items.push({ text: `${kind} ${guest.vmid}${namePart} will restart during the migration to ${tgtNode}, then run on the target.` });
@@ -1087,9 +1132,13 @@ function openConfirmModal() {
     text: `Proxmox will migrate it directly to storage '${state.targetStorage}' on ${tgtNode} as ${kind} ${tgtVmid}. Its network cards will connect to bridge '${state.targetBridge}'.`,
   });
   if (state.startAfter) {
-    items.push({ text: guest.status === "running" && guest.type === "qemu"
-      ? `The guest will be running on ${tgtNode} when the move finishes.`
-      : `The guest will be started on ${tgtNode} when the move finishes.` });
+    if (removeRootOnly) {
+      items.push({ text: `After the settings are restored, the guest will be started on ${tgtNode}.` });
+    } else {
+      items.push({ text: guest.status === "running" && guest.type === "qemu"
+        ? `The guest will be running on ${tgtNode} when the move finishes.`
+        : `The guest will be started on ${tgtNode} when the move finishes.` });
+    }
   } else {
     items.push({ text: `Start on target is off. The guest will stay stopped on ${tgtNode}.` });
   }
@@ -1101,7 +1150,11 @@ function openConfirmModal() {
   } else {
     items.push({ text: `Proxmox will keep the source guest on ${srcNode} in a stopped state after the move.` });
   }
-  items.push({ text: "If the move fails, PveMigrate tries to keep the source guest running or start it again." });
+  items.push({
+    text: removeRootOnly
+      ? "If the move fails, PveMigrate tries to restore the removed settings on the source and keep the source guest running or start it again."
+      : "If the move fails, PveMigrate tries to keep the source guest running or start it again.",
+  });
 
   dom.modalTitle.textContent = `Move ${kind} ${guest.vmid} to ${tgtNode}?`;
   dom.modalList.replaceChildren();
@@ -1111,7 +1164,9 @@ function openConfirmModal() {
   hideModalError();
 
   let confirmLabel = "Start move";
-  if (guest.status === "running" && state.startAfter && guest.type === "qemu") {
+  if (removeRootOnly) {
+    confirmLabel = guest.status === "running" ? "Shut down and move" : "Start move";
+  } else if (guest.status === "running" && state.startAfter && guest.type === "qemu") {
     confirmLabel = "Start live move";
   } else if (guest.status === "running" && state.startAfter) {
     confirmLabel = "Restart and move";
@@ -1286,9 +1341,19 @@ function renderSuccess(job) {
     : (result.source_kept
       ? `The source guest stays stopped on ${result.source_node}.`
       : `Check the source node ${result.source_node} for the old guest.`);
+  let settingsNote = "";
+  if (result.settings_removed) {
+    if (result.target_settings_restored) {
+      settingsNote = result.source_kept && result.source_settings_restored
+        ? " The restricted settings were restored on the target and on the source copy."
+        : " The restricted settings were restored on the target.";
+    } else {
+      settingsNote = " The restricted settings were not restored on the target. Add them on the target in the Proxmox web interface.";
+    }
+  }
   if (result.running) {
     dom.successTitle.textContent = `${kind} ${result.target_vmid} is running on ${result.target_node}`;
-    dom.successMessage.textContent = `The migration finished in ${timing}. ${sourceNote}`;
+    dom.successMessage.textContent = `The migration finished in ${timing}. ${sourceNote}${settingsNote}`;
   } else {
     dom.successTitle.textContent = `${kind} ${result.target_vmid} is stopped on ${result.target_node}`;
     const keptNote = result.source_deleted
@@ -1296,7 +1361,7 @@ function renderSuccess(job) {
       : (result.source_kept
         ? `The source guest also stays stopped on ${result.source_node}.`
         : `Check the source node ${result.source_node} for the old guest.`);
-    dom.successMessage.textContent = `The migration finished in ${timing}. Start on target was off, so the guest is stopped on the target. ${keptNote}`;
+    dom.successMessage.textContent = `The migration finished in ${timing}. Start on target was off, so the guest is stopped on the target. ${keptNote}${settingsNote}`;
   }
 
   dom.jobWarnings.replaceChildren();
@@ -1456,7 +1521,13 @@ async function returnToSelect(keepSelection) {
     state.targetBridge = "";
     state.startAfter = true;
     state.deleteSource = false;
+    state.removeRootOnly = false;
+    state.targetRestoreUsername = "root@pam";
+    state.targetRestorePassword = "";
     dom.deleteSource.checked = false;
+    dom.removeRootOnly.checked = false;
+    dom.restoreUsername.value = "root@pam";
+    dom.restorePassword.value = "";
   }
   state.preflight = null;
   state.preflightError = null;
@@ -1560,6 +1631,26 @@ function bindEvents() {
   dom.deleteSource.addEventListener("change", () => {
     state.deleteSource = dom.deleteSource.checked;
     schedulePreflight(0);
+  });
+
+  dom.removeRootOnly.addEventListener("change", () => {
+    state.removeRootOnly = dom.removeRootOnly.checked;
+    schedulePreflight(0);
+  });
+
+  dom.restoreUsername.addEventListener("input", () => {
+    state.targetRestoreUsername = dom.restoreUsername.value;
+    if (state.removeRootOnly) schedulePreflight(350);
+  });
+
+  dom.restorePassword.addEventListener("input", () => {
+    state.targetRestorePassword = dom.restorePassword.value;
+  });
+
+  // Wait for blur or Enter before the target login, so partial passwords are not sent.
+  dom.restorePassword.addEventListener("change", () => {
+    state.targetRestorePassword = dom.restorePassword.value;
+    if (state.removeRootOnly) schedulePreflight(0);
   });
 
   dom.openConfirm.addEventListener("click", openConfirmModal);

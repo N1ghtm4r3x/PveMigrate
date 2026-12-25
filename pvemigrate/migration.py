@@ -30,15 +30,20 @@ LIVE_API_FIX_VERSION = (8, 2, 5)
 GUEST_UID_VERSION = (9, 3, 0)
 
 STEP_ORDER = ["shutdown", "migrate", "start", "verify"]
+STEP_ORDER_WITH_SETTINGS = ["shutdown", "unset", "migrate", "restore", "start", "verify"]
 STEP_TITLES = {
     "shutdown": "Shut down source",
+    "unset": "Remove restricted settings",
     "migrate": "Migrate to target",
+    "restore": "Restore guest settings",
     "start": "Start on target",
     "verify": "Check the result",
 }
 STEP_FAIL_TITLES = {
     "shutdown": "Source guest did not shut down",
+    "unset": "Could not remove restricted settings",
     "migrate": "Migration failed",
+    "restore": "Could not restore guest settings",
     "start": "Guest did not start",
     "verify": "Guest check failed",
 }
@@ -151,6 +156,12 @@ def validate_side_config(raw: object) -> dict:
         "auth_type": auth_type,
         "verify_tls": _bool(raw.get("verify_tls"), True),
         "migrate_host": migrate_host,
+        "restore_username": (
+            str(raw.get("restore_username") or "").strip()
+            if "restore_username" in raw
+            else "root@pam"
+        ),
+        "restore_password": str(raw.get("restore_password") or ""),
     }
 
     if auth_type == "password":
@@ -555,6 +566,190 @@ def _build_target_endpoint(cfg: dict, endpoint: dict) -> str:
     )
 
 
+def _lxc_feature_names(value: object) -> list[str]:
+    names: list[str] = []
+    for part in str(value or "").split(","):
+        piece = part.strip()
+        if not piece:
+            continue
+        name = piece.split("=", 1)[0].strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _lxc_mount_is_host_path(value: object) -> bool:
+    """Return True when a mount point volume is a host path (bind or device mount)."""
+
+    tokens = [part.strip() for part in str(value or "").split(",") if part.strip()]
+    volume = ""
+    for index, token in enumerate(tokens):
+        if token.startswith("volume="):
+            volume = token.split("=", 1)[1].strip()
+            break
+        if index == 0 and "=" not in token:
+            volume = token
+    return volume.startswith("/")
+
+
+def _root_only_changes(guest_type: str, config: dict) -> list[dict]:
+    """Find guest settings that Proxmox only lets a root@pam session set on the target.
+
+    Remote migration applies the guest config on the target with the API token.
+    Proxmox checks the literal user name ``root@pam`` for these settings, so an
+    API token (even one with Administrator on '/') gets HTTP 403 during the move.
+
+    Each entry has display text and the config changes that remove the setting
+    on the source and restore it later.
+    """
+
+    changes: list[dict] = []
+
+    if guest_type == "lxc":
+        features_raw = str(config.get("features") or "").strip()
+        feature_names = _lxc_feature_names(features_raw)
+        unprivileged = _bool(config.get("unprivileged"), False)
+        blocked = [name for name in feature_names if not (unprivileged and name == "nesting")]
+        if blocked:
+            names = ", ".join(f"'{name}'" for name in blocked)
+            privileged_note = (
+                "" if unprivileged else " A privileged container cannot set any feature flag with an API token."
+            )
+            kept = [
+                part.strip()
+                for part in features_raw.split(",")
+                if part.strip() and part.strip().split("=", 1)[0].strip() not in blocked
+            ]
+            changes.append(
+                {
+                    "code": "lxc_root_only_features",
+                    "title": "Container feature flags need root@pam",
+                    "message": f"Container feature flags {names} can only be set on the target by a root@pam password session.{privileged_note} The target API token cannot apply them, so Proxmox rejects the move.",
+                    "hint": "Turn on 'Temporarily remove settings that need root@pam', or remove these flags in the container's Options → Features in the Proxmox web interface. Keep 'nesting' alone if the container is unprivileged. Run the move, then set the flags again on the target.",
+                    "summary": f"container feature flags {names}",
+                    "restore": {"features": features_raw},
+                    "set": {"features": ",".join(kept)} if kept else {},
+                    "delete": [] if kept else ["features"],
+                }
+            )
+
+        mount_values: dict[str, str] = {}
+        for key, value in config.items():
+            key_text = str(key)
+            text = str(value or "")
+            if re.fullmatch(r"(?:mp|unused)\d+", key_text) and _lxc_mount_is_host_path(text):
+                mount_values[key_text] = text
+        if mount_values:
+            mount_keys = sorted(mount_values)
+            names = ", ".join(f"'{key}'" for key in mount_keys)
+            changes.append(
+                {
+                    "code": "lxc_root_only_mounts",
+                    "title": "Bind or device mounts need root@pam",
+                    "message": f"Container mount points {names} are host paths, not normal volumes. Proxmox only lets a root@pam password session set them on the target, so the API token cannot apply them during the move.",
+                    "hint": "Turn on 'Temporarily remove settings that need root@pam', or remove these mount points in the container's Resources settings in the Proxmox web interface. Run the move, then add them again on the target.",
+                    "summary": f"mount points {names}",
+                    "restore": {key: mount_values[key] for key in mount_keys},
+                    "set": {},
+                    "delete": mount_keys,
+                }
+            )
+
+        device_keys = sorted(str(key) for key in config if re.fullmatch(r"dev\d+", str(key)))
+        if device_keys:
+            names = ", ".join(f"'{key}'" for key in device_keys)
+            changes.append(
+                {
+                    "code": "lxc_root_only_devices",
+                    "title": "Device passthrough needs root@pam",
+                    "message": f"Container device passthrough entries {names} can only be set on the target by a root@pam password session. The target API token cannot apply them, so Proxmox rejects the move.",
+                    "hint": "Turn on 'Temporarily remove settings that need root@pam', or remove these entries in the container's Resources settings in the Proxmox web interface. Run the move, then add them again on the target.",
+                    "summary": f"device passthrough {names}",
+                    "restore": {key: str(config[key]) for key in device_keys},
+                    "set": {},
+                    "delete": device_keys,
+                }
+            )
+
+    elif guest_type == "qemu":
+        root_only = [name for name in ("arch", "args") if str(config.get(name) or "").strip()]
+        if root_only:
+            names = ", ".join(f"'{name}'" for name in root_only)
+            changes.append(
+                {
+                    "code": "qemu_root_only_config",
+                    "title": "VM settings need root@pam",
+                    "message": f"VM settings {names} can only be set on the target by a root@pam password session. The target API token cannot apply them, so Proxmox rejects the move.",
+                    "hint": "Turn on 'Temporarily remove settings that need root@pam', or remove these settings from the VM (in the VM's Options or with 'qm set') and add them again on the target after the move.",
+                    "summary": f"VM settings {names}",
+                    "restore": {name: str(config[name]) for name in root_only},
+                    "set": {},
+                    "delete": root_only,
+                }
+            )
+
+        local_keys: list[str] = []
+        for key, value in config.items():
+            key_text = str(key)
+            text = str(value or "").strip()
+            if re.fullmatch(r"hostpci\d+", key_text):
+                if not re.search(r"(?:^|,)\s*mapping=", text):
+                    local_keys.append(key_text)
+            elif re.fullmatch(r"usb\d+", key_text):
+                if not re.search(r"(?:^|,)\s*mapping=", text) and not re.fullmatch(r"(?:host=)?spice", text, re.I):
+                    local_keys.append(key_text)
+            elif re.fullmatch(r"serial\d+", key_text) and text != "socket":
+                local_keys.append(key_text)
+        local_keys.sort()
+        if local_keys:
+            names = ", ".join(f"'{key}'" for key in local_keys)
+            changes.append(
+                {
+                    "code": "qemu_local_devices",
+                    "title": "VM uses local hardware that cannot move",
+                    "message": f"The VM has local hardware settings {names}. Native remote migration cannot move host devices, and Proxmox only lets a root@pam password session set them on the target.",
+                    "hint": "Turn on 'Temporarily remove settings that need root@pam', or remove these devices from the VM's Hardware in the Proxmox web interface and add them again on the target after the move.",
+                    "summary": f"local hardware {names}",
+                    "restore": {key: str(config[key]) for key in local_keys},
+                    "set": {},
+                    "delete": local_keys,
+                }
+            )
+
+    if str(config.get("hookscript") or "").strip():
+        changes.append(
+            {
+                "code": "root_only_hookscript",
+                "title": "Hookscript needs root@pam",
+                "message": "The guest has a hookscript. Proxmox only lets a root@pam password session set it on the target, and the move does not copy the script file. The target API token cannot apply it.",
+                "hint": "Copy the hookscript to the target and note its path. Turn on 'Temporarily remove settings that need root@pam', or remove the hookscript setting from the guest and add it again on the target after the move.",
+                "summary": "hookscript",
+                "restore": {"hookscript": str(config["hookscript"])},
+                "set": {},
+                "delete": ["hookscript"],
+            }
+        )
+
+    return changes
+
+
+def _root_only_removal(changes: list[dict]) -> dict:
+    """Merge root-only changes into one restore map and one unset change set."""
+
+    restore: dict[str, str] = {}
+    set_values: dict[str, str] = {}
+    delete: list[str] = []
+    for change in changes:
+        restore.update(change["restore"])
+        set_values.update(change["set"])
+        for key in change["delete"]:
+            if key not in delete:
+                delete.append(key)
+    for key in delete:
+        set_values.pop(key, None)
+    return {"restore": restore, "set": set_values, "delete": delete}
+
+
 # ---------------------------------------------------------------------------
 # Preflight
 
@@ -596,6 +791,7 @@ def preflight(raw_request: object) -> dict:
         )
     start_after = _bool(raw_request.get("start_after"), True)
     delete_source = _bool(raw_request.get("delete_source"), False)
+    remove_root_only = _bool(raw_request.get("remove_root_only"), False)
 
     src_client = build_client(src_cfg)
     tgt_client = build_client(tgt_cfg)
@@ -735,7 +931,9 @@ def preflight(raw_request: object) -> dict:
                 "target_bridge": "",
                 "start_after": start_after,
                 "delete_source": delete_source,
+                "remove_root_only": False,
             },
+            "root_only": [],
             "target_conflict": None,
             "suggested_vmid": None,
         }
@@ -776,9 +974,97 @@ def preflight(raw_request: object) -> dict:
                 "guest_locked",
                 "Source guest is locked",
                 f"Guest {src_vmid} is locked by another Proxmox task ({lock}).",
-                "Wait for the running migration, backup, snapshot, or other task to finish, then check again.",
+                "Wait for the running task to finish, then check again. If no task is still running, clear the stale lock with 'qm unlock <vmid>' or 'pct unlock <vmid>' on the source node.",
             )
         )
+
+    # Settings that Proxmox only lets a root@pam session set on the target.
+    root_only_changes = _root_only_changes(guest_type, guest_config)
+    root_only_issues = [
+        _issue(change["code"], change["title"], change["message"], change["hint"])
+        for change in root_only_changes
+    ]
+    remove_root_only_active = remove_root_only and bool(root_only_changes)
+    if root_only_changes and not remove_root_only:
+        errors.extend(root_only_issues)
+    elif remove_root_only_active:
+        errors_before_root_only_auth = len(errors)
+        if src_cfg["auth_type"] != "password" or src_cfg["username"] != "root@pam":
+            errors.append(
+                _issue(
+                    "root_restore_source_auth",
+                    "Source needs root@pam password sign-in",
+                    "To remove and restore these settings, PveMigrate must change the guest config as root@pam. Proxmox does not accept an API token or another user for this change, even with Administrator rights.",
+                    "Edit the source connection and sign in with the user name root@pam and its password, then reconnect. Select the guest again and turn on the option. If root@pam uses two-factor sign-in, remove the settings by hand instead.",
+                )
+            )
+        restore_username = str(tgt_cfg.get("restore_username") or "")
+        restore_password = str(tgt_cfg.get("restore_password") or "")
+        if not restore_username:
+            errors.append(
+                _issue(
+                    "root_restore_target_auth",
+                    "Target user name is needed",
+                    "Enter the target user for the restore sign-in. Proxmox accepts only root@pam for these config changes.",
+                    "Enter root@pam as the target user name in the fields below the option, then check again.",
+                )
+            )
+        elif restore_username != "root@pam":
+            errors.append(
+                _issue(
+                    "root_restore_target_auth",
+                    "Target user must be root@pam",
+                    "Proxmox only accepts the user root@pam for these config changes. No other user or API token can change them, even with Administrator rights.",
+                    "Enter root@pam as the target user name, or remove the settings by hand.",
+                )
+            )
+        elif not restore_password:
+            errors.append(
+                _issue(
+                    "root_restore_target_auth",
+                    "Target root@pam password is needed",
+                    "To restore these settings on the target, PveMigrate needs a root@pam password sign-in on the target. The target API token cannot change them, even with Administrator rights.",
+                    "Enter the target root@pam password in the fields below the option, then wait for the check to finish. If root@pam uses two-factor sign-in, remove the settings by hand instead.",
+                )
+            )
+        else:
+            try:
+                restore_client = PveClient(
+                    tgt_cfg["url"],
+                    auth_type="password",
+                    username=restore_username,
+                    password=restore_password,
+                    verify_tls=tgt_cfg.get("verify_tls", True),
+                )
+                restore_client.authenticate()
+            except PveMigrateError as exc:
+                if exc.code == "auth_failed":
+                    errors.append(
+                        _issue(
+                            "root_restore_target_auth",
+                            "Target root@pam password was rejected",
+                            "Proxmox rejected the root@pam password for the target.",
+                            "Check the root@pam password for the target, then check again. If root@pam uses two-factor sign-in, remove the settings by hand instead.",
+                        )
+                    )
+                else:
+                    errors.append(_issue_from_error(exc, prefix="Target root@pam sign-in"))
+        if len(errors) == errors_before_root_only_auth:
+            summaries = "; ".join(change["summary"] for change in root_only_changes)
+            warning_hint = (
+                "Keep the guest stopped until the job finishes. If the move fails, PveMigrate tries to "
+                "restore the settings on the source before it starts the guest again."
+            )
+            if any(change["code"] == "root_only_hookscript" for change in root_only_changes):
+                warning_hint += " Copy the hookscript file to the target before the move."
+            warnings.append(
+                _issue(
+                    "root_only_removed",
+                    "Restricted settings will be removed and restored",
+                    f"Before the move, PveMigrate will remove: {summaries}. It restores them on the target before the guest starts and on the source if the source copy is kept. The guest must be stopped for these changes, so this move runs offline.",
+                    warning_hint,
+                )
+            )
 
     # --- Proxmox version checks ---------------------------------------------
     src_ver = _parse_pve_version(src_version)
@@ -806,6 +1092,7 @@ def preflight(raw_request: object) -> dict:
         guest_type == "qemu"
         and guest["status"] == "running"
         and start_after
+        and not remove_root_only_active
         and ((src_ver and src_ver < LIVE_API_FIX_VERSION) or (tgt_ver and tgt_ver < LIVE_API_FIX_VERSION))
     ):
         warnings.append(
@@ -819,7 +1106,20 @@ def preflight(raw_request: object) -> dict:
 
     # --- Source state notices ------------------------------------------------
     if guest["status"] == "running":
-        if start_after and guest_type == "qemu":
+        if remove_root_only_active:
+            outcome = (
+                "After the move, the settings are restored and the guest is started on the target."
+                if start_after
+                else "After the move, the settings are restored on the target and the guest stays stopped there."
+            )
+            notices.append(
+                _issue(
+                    "source_cold",
+                    "Source guest will be shut down",
+                    f"{_kind_short(guest_type)} {src_vmid} is running on {actual_src_node}. It will be shut down gracefully, then PveMigrate removes the restricted settings before the offline migration. {outcome}",
+                )
+            )
+        elif start_after and guest_type == "qemu":
             notices.append(
                 _issue(
                     "source_live",
@@ -845,6 +1145,8 @@ def preflight(raw_request: object) -> dict:
             )
     else:
         message = f"{_kind_short(guest_type)} {src_vmid} is already stopped on {actual_src_node}."
+        if remove_root_only_active:
+            message += " PveMigrate removes the restricted settings before the offline migration and restores them on the target."
         if start_after:
             message += " It will be started on the target after the migration."
         notices.append(_issue("source_stopped", "Source guest is stopped", message))
@@ -1114,7 +1416,9 @@ def preflight(raw_request: object) -> dict:
             "target_bridge": effective_tgt_bridge or "",
             "start_after": start_after,
             "delete_source": delete_source,
+            "remove_root_only": remove_root_only_active,
         },
+        "root_only": root_only_issues,
         "target_conflict": target_conflict,
         "suggested_vmid": suggested_vmid,
     }
@@ -1129,26 +1433,99 @@ def _task_ok(exitstatus: object) -> bool:
     return text == "OK" or text.startswith("WARNINGS")
 
 
+_GENERIC_TASK_ERRORS = (
+    "",
+    "job errors",
+    "errors",
+    "migration aborted",
+    "migration failed",
+    "move failed",
+    "task failed",
+    "command failed",
+)
+
+
+def _shorten_task_error(text: str) -> str:
+    match = re.search(r"failed to handle '[^']+' command - (.+)$", text)
+    if match:
+        return match.group(1).strip()
+    if len(text) > 500:
+        return text[:499].rstrip() + "…"
+    return text
+
+
 def _task_error_text(exitstatus: object, log_lines: list[str]) -> str:
     text = str(exitstatus or "").strip()
-    if text.lower() in ("", "job errors", "errors"):
-        for line in reversed(log_lines[-160:]):
-            clean = line.strip()
-            if clean.startswith("TASK ERROR:"):
-                return clean.split(":", 1)[1].strip()
-            if clean.startswith("ERROR:"):
-                return clean.split(":", 1)[1].strip()
-        return "The Proxmox task reported errors."
     if text.startswith("TASK ERROR:"):
         text = text.split(":", 1)[1].strip()
-    return text
+
+    candidates: list[str] = []
+    for line in log_lines[-160:]:
+        clean = line.strip()
+        if clean.startswith("TASK ERROR:"):
+            clean = clean.split(":", 1)[1].strip()
+        elif clean.startswith("ERROR:"):
+            clean = clean.split(":", 1)[1].strip()
+        else:
+            continue
+        if clean and clean not in candidates:
+            candidates.append(clean)
+
+    def _specific(item: str) -> bool:
+        lower = item.lower()
+        return (
+            lower not in _GENERIC_TASK_ERRORS
+            and not lower.startswith("migration aborted")
+            and not lower.startswith("found stale volume copy")
+        )
+
+    if text.lower() in _GENERIC_TASK_ERRORS or text.lower().startswith("migration aborted"):
+        chosen = next((item for item in candidates if _specific(item)), None)
+        if chosen:
+            return _shorten_task_error(chosen)
+        return text or "The Proxmox task reported errors."
+    return _shorten_task_error(text)
 
 
 def _friendly_task_hint(context: str, exitstatus: str, log_lines: list[str]) -> str:
     blob = (exitstatus + "\n" + "\n".join(log_lines[-160:])).lower()
+    if context == "settings":
+        if any(
+            phrase in blob
+            for phrase in (
+                "only allowed for root@pam",
+                "only root",
+                "permission check failed",
+                "permission denied",
+                "403",
+            )
+        ):
+            return "Proxmox only lets a root@pam password session change this setting, even with Administrator on '/'. Check that the root@pam password for that host works and that root@pam can sign in through the API."
+        if "locked" in blob:
+            return "The guest is locked by another Proxmox task. Wait for the task to finish, then try again."
+        return "Proxmox rejected the guest setting change. Check that the guest is stopped and that the host connection works, then try again."
     if context == "migrate":
         if "tunnel endpoint too old" in blob or ("too old" in blob and "upgrade" in blob):
             return "The target Proxmox version is too old for this source. Upgrade the target host, then try again."
+        root_only = (
+            "only allowed for root@pam" in blob
+            or "user != root@pam" in blob
+            or "only root can set" in blob
+            or "only root can modify" in blob
+            or "only root can delete" in blob
+            or "only root may use" in blob
+            or "only root@pam can set" in blob
+        )
+        if root_only:
+            if "feature" in blob:
+                return "Proxmox only lets a root@pam password session set this container feature flag on the target, even with Administrator on '/'. This is a Proxmox limit, not a missing permission. Remove the flag (keep 'nesting' alone if the container is unprivileged), run the move, then set the flag again on the target."
+            if "hookscript" in blob:
+                return "Proxmox only lets a root@pam password session set a hookscript, and the move does not copy the script file. Copy the script to the target, remove the hookscript setting from the guest, run the move, then set it again on the target."
+            if "mount point" in blob:
+                return "Proxmox only lets a root@pam password session set bind or device mounts on the target, even with Administrator on '/'. Remove the mount point from the container, run the move, then add it again on the target."
+            if "device passthrough" in blob:
+                return "Proxmox only lets a root@pam password session set device passthrough on the target, even with Administrator on '/'. Remove the device from the container, run the move, then add it again on the target."
+            return "Proxmox only lets a root@pam password session set this guest setting on the target, even with Administrator on '/'. This is a Proxmox limit, not a missing permission. Remove the setting before the move, run the move, then set it again on the target."
         if "replicat" in blob:
             return "Remove the replication job for this guest on the source before the remote migration, then try again."
         if "configured for ha" in blob or "ha-managed" in blob:
@@ -1340,7 +1717,7 @@ def _guest_exists(client: PveClient, node: str, guest_type: str, vmid: int) -> b
 
 
 class Job:
-    def __init__(self, lock_keys: set[str]) -> None:
+    def __init__(self, lock_keys: set[str], step_ids: list[str] | None = None) -> None:
         self.id = uuid.uuid4().hex
         self._lock = threading.RLock()
         self._lock_keys = lock_keys
@@ -1349,9 +1726,10 @@ class Job:
         self.ended_at: float | None = None
         self.updated_at = self.created_at
         self.status = "running"
+        self.step_ids = list(step_ids or STEP_ORDER)
         self.steps = [
             {"id": step_id, "title": STEP_TITLES[step_id], "state": "pending", "detail": ""}
-            for step_id in STEP_ORDER
+            for step_id in self.step_ids
         ]
         self.current_step: str | None = None
         self.logs: list[dict] = []
@@ -1392,6 +1770,9 @@ class Job:
 
     def _step(self, step_id: str) -> dict | None:
         return next((step for step in self.steps if step["id"] == step_id), None)
+
+    def has_step(self, step_id: str) -> bool:
+        return step_id in self.step_ids
 
     def step_start(self, step_id: str, detail: str = "") -> None:
         with self._lock:
@@ -1520,8 +1901,9 @@ class JobManager:
                 },
                 "start_after": _bool(raw_request.get("start_after"), True),
                 "delete_source": _bool(raw_request.get("delete_source"), False),
+                "remove_root_only": _bool(raw_request.get("remove_root_only"), False),
             }
-            job = Job(keys)
+            job = Job(keys, STEP_ORDER_WITH_SETTINGS if eff.get("remove_root_only") else None)
             self._jobs[job.id] = job
             self._prune_locked()
         try:
@@ -1598,6 +1980,22 @@ def _finish_job_with_error(
     job.log(f"{title}: {err.message}", "error")
 
     source_exists = _guest_exists(src, src_node, gtype, src_vmid)
+    removed_settings = state.get("removed_settings") or {}
+    if state.get("settings_removed") and removed_settings and source_exists is True:
+        job.log(f"Trying to restore the removed settings on {guest_label} on {src_node}.", "warn")
+        try:
+            src.set_guest_config(src_node, gtype, src_vmid, values=removed_settings, delete=[])
+            state["source_settings_restored"] = True
+            job.log(f"Restored the removed settings on {guest_label} on {src_node}.", "ok")
+        except PveMigrateError as exc:
+            notes.append(
+                f"Could not restore the removed settings on {src_node}: {exc.message} Add them in the Proxmox web interface. The saved values are in the log above."
+            )
+            job.log(f"Could not restore the removed settings on {src_node}: {exc.message}", "error")
+    elif state.get("settings_removed") and removed_settings and source_exists is None:
+        notes.append(
+            f"Could not check whether the removed settings are missing on the source guest {src_vmid} on {src_node}. Check the source node and add them if needed. The saved values are in the log above."
+        )
     if source_exists is False and state.get("source_deleted"):
         notes.append(f"The source guest {src_vmid} was removed from {src_node}.")
     elif source_exists is True and state.get("initial_running"):
@@ -1642,6 +2040,13 @@ def _finish_job_with_error(
         target_vmid = state.get("target_vmid", src_vmid)
         target_node = state.get("target_node", "the target")
         notes.append(f"{target_kind} {target_vmid} is on {target_node}. Check it there before you try again.")
+    if state.get("migrated") and state.get("settings_removed") and not state.get("target_settings_restored"):
+        target_kind = "VM" if gtype == "qemu" else "CT"
+        target_vmid = state.get("target_vmid", src_vmid)
+        target_node = state.get("target_node", "the target")
+        notes.append(
+            f"{target_kind} {target_vmid} on {target_node} does not have the removed settings. Add them in the Proxmox web interface before you start it. The saved values are in the log above."
+        )
 
     job.error = {
         "code": err.code,
@@ -1740,6 +2145,7 @@ def _run_job(job: Job, req: dict, plan: dict) -> None:
     target_bridge = req["target_bridge"]
     start_after = bool(req["start_after"])
     delete_source = bool(req["delete_source"])
+    remove_root_only = bool(req.get("remove_root_only")) and job.has_step("unset")
     endpoint_info = req["target_endpoint"]
     target_endpoint = _build_target_endpoint(tgt_cfg, endpoint_info)
 
@@ -1770,8 +2176,20 @@ def _run_job(job: Job, req: dict, plan: dict) -> None:
             current = str(guest.get("status") or "")
         was_running = current == "running"
         state["initial_running"] = was_running
-        will_online = gtype == "qemu" and was_running and start_after
-        will_restart = gtype == "lxc" and was_running and start_after
+        restrict_changes = (
+            _root_only_changes(gtype, src.guest_config(src_node, gtype, src_vmid))
+            if remove_root_only
+            else []
+        )
+        removal = _root_only_removal(restrict_changes)
+        has_removal = bool(removal["restore"])
+        summaries = "; ".join(change["summary"] for change in restrict_changes)
+        state["settings_removed"] = False
+        state["removed_settings"] = removal["restore"]
+        state["source_settings_restored"] = False
+        state["target_settings_restored"] = False
+        will_online = gtype == "qemu" and was_running and start_after and not has_removal
+        will_restart = gtype == "lxc" and was_running and start_after and not has_removal
 
         if not was_running:
             job.step_skip("shutdown", "Already stopped on the source.")
@@ -1783,8 +2201,49 @@ def _run_job(job: Job, req: dict, plan: dict) -> None:
             job.step_skip("shutdown", "Container restart migration handles the shutdown.")
             job.log(f"{guest_label} is running. Proxmox will restart it during the migration.", "info")
         else:
+            if has_removal:
+                job.log(
+                    f"{guest_label} is running. It must be stopped so PveMigrate can remove the restricted settings before the move.",
+                    "info",
+                )
             _shutdown_source(job, src, src_node, gtype, src_vmid, guest_label)
             state["source_stopped_by_us"] = True
+
+        # --- 1b. Remove settings that the target token cannot apply ----------
+        if job.has_step("unset"):
+            if not has_removal:
+                job.step_skip("unset", "No restricted settings found.")
+            else:
+                job.step_start("unset", "Removing settings that need root@pam...")
+                job.log(
+                    f"Removing restricted settings from {guest_label} on {src_node}: {summaries}.",
+                    "info",
+                )
+                saved = "; ".join(f"{key}={value}" for key, value in removal["restore"].items())
+                job.log(f"Saved settings to restore later: {saved}.", "info")
+                try:
+                    src.set_guest_config(
+                        src_node,
+                        gtype,
+                        src_vmid,
+                        values=removal["set"],
+                        delete=removal["delete"],
+                    )
+                except PveMigrateError as exc:
+                    hint = _friendly_task_hint("settings", exc.message, [])
+                    if exc.code == "auth_failed":
+                        hint = "The source rejected the root@pam password. Edit the source connection, sign in again with root@pam, then try again."
+                    raise StepFailure(
+                        "unset",
+                        exc.message,
+                        code=exc.code,
+                        title="Could not remove restricted settings",
+                        hint=hint,
+                    ) from exc
+                state["settings_removed"] = True
+                state["removed_settings"] = removal["restore"]
+                job.step_done("unset", f"Removed: {summaries}.")
+                job.log(f"Removed the restricted settings from {guest_label} on {src_node}.", "ok")
 
         # --- 2. Native Proxmox remote migration -----------------------------
         mode_word = "live " if will_online else ("restart " if will_restart else "")
@@ -1854,6 +2313,56 @@ def _run_job(job: Job, req: dict, plan: dict) -> None:
             detail = f"Migrated to {tgt_node} as {kind_short} {tgt_vmid}"
         job.step_done("migrate", detail)
         job.log(f"Proxmox migration task finished. {guest_label} is now on {tgt_node}.", "ok")
+
+        # --- 2b. Restore settings on the target before it starts --------------
+        if job.has_step("restore"):
+            if not has_removal:
+                job.step_skip("restore", "No settings to restore.")
+            else:
+                job.step_start("restore", "Restoring settings on the target...")
+                job.log(
+                    f"Restoring restricted settings on {guest_label} on {tgt_node}: {summaries}.",
+                    "info",
+                )
+                restore_client = PveClient(
+                    tgt_cfg["url"],
+                    auth_type="password",
+                    username=tgt_cfg.get("restore_username") or "root@pam",
+                    password=tgt_cfg.get("restore_password", ""),
+                    verify_tls=tgt_cfg.get("verify_tls", True),
+                )
+                try:
+                    restore_client.set_guest_config(
+                        tgt_node,
+                        gtype,
+                        tgt_vmid,
+                        values=removal["restore"],
+                        delete=[],
+                    )
+                    restored_config = restore_client.guest_config(tgt_node, gtype, tgt_vmid)
+                except PveMigrateError as exc:
+                    hint = _friendly_task_hint("settings", exc.message, [])
+                    if exc.code == "auth_failed":
+                        hint = "The target rejected the root@pam password. Check the target root@pam password, then try again. The target API token is still needed for the migration itself."
+                    raise StepFailure(
+                        "restore",
+                        exc.message,
+                        code=exc.code,
+                        title="Could not restore guest settings",
+                        hint=hint,
+                    ) from exc
+                missing = [key for key in removal["restore"] if key not in restored_config]
+                if missing:
+                    raise StepFailure(
+                        "restore",
+                        f"Proxmox did not keep these settings on the target: {', '.join(missing)}.",
+                        code="settings_restore_missing",
+                        title="Guest settings were not restored",
+                        hint="Add the missing settings on the target in the Proxmox web interface.",
+                    )
+                state["target_settings_restored"] = True
+                job.step_done("restore", f"Restored on {tgt_node}.")
+                job.log(f"Restored the restricted settings on {guest_label} on {tgt_node}.", "ok")
 
         # --- 3. Start on target ----------------------------------------------
         if not start_after:
@@ -1960,8 +2469,26 @@ def _run_job(job: Job, req: dict, plan: dict) -> None:
                 )
             elif source_exists is True:
                 job.log(f"The source guest stays stopped on {src_node}.", "info")
+                if has_removal:
+                    try:
+                        src.set_guest_config(src_node, gtype, src_vmid, values=removal["restore"], delete=[])
+                        state["source_settings_restored"] = True
+                        job.log(f"Restored the restricted settings on the source guest on {src_node}.", "ok")
+                    except PveMigrateError as exc:
+                        job.add_warning(
+                            "source_settings_restore_failed",
+                            f"The source guest {src_vmid} on {src_node} is missing the removed settings: {exc.message}",
+                            "Add the settings on the source in the Proxmox web interface, or remove the source copy. The saved values are in the log above.",
+                        )
+                        job.log(f"Could not restore the settings on the source guest: {exc.message}", "warn")
             else:
                 job.log(f"Could not check whether the source guest is still on {src_node}.", "warn")
+                if has_removal:
+                    job.add_warning(
+                        "source_settings_not_restored",
+                        f"The removed settings were not restored on the source node {src_node} because PveMigrate could not check the source guest.",
+                        "Check the source guest and add the settings again if it is still there.",
+                    )
 
         if target_status == "running":
             detail = f"{kind_short} {tgt_vmid} is running on {tgt_node}"
@@ -1983,6 +2510,9 @@ def _run_job(job: Job, req: dict, plan: dict) -> None:
             "start_after": start_after,
             "source_deleted": bool(state.get("source_deleted")),
             "source_kept": not delete_source and source_exists is True,
+            "settings_removed": has_removal,
+            "target_settings_restored": bool(state.get("target_settings_restored")),
+            "source_settings_restored": bool(state.get("source_settings_restored")),
             "target_storage": disk_storage,
             "target_bridge": target_bridge,
             "elapsed_seconds": None,

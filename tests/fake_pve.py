@@ -123,6 +123,9 @@ class FakePve:
         self.fail_next_shutdown: str | None = None
         self.fail_next_remote_migrate_immediate: str | None = None
         self.fail_next_remote_migrate: str | None = None
+        self.fail_next_remote_migrate_exitstatus: str | None = None
+        self.fail_next_config_update: str | None = None
+        self.config_updates: list[dict] = []
         self.remote_migrate_delay: float = 0.0
         self.force_migrated_status: str | None = None
         self.remote_migrations: list[dict] = []
@@ -192,6 +195,22 @@ class FakePve:
         if method.upper() in ("POST", "PUT", "DELETE"):
             return (headers.get("CSRFPreventionToken") or "") == info["csrf"]
         return True
+
+    def auth_user(self, method: str, headers) -> str:
+        """Return the user name for a valid request: root@pam for a ticket, else the token ID."""
+        auth = headers.get("Authorization") or ""
+        if auth.startswith("PVEAPIToken="):
+            token = auth[len("PVEAPIToken="):]
+            return token.split("=", 1)[0] if "=" in token else ""
+        cookie = headers.get("Cookie") or ""
+        for part in cookie.split(";"):
+            piece = part.strip()
+            if piece.startswith("PVEAuthCookie="):
+                ticket = piece[len("PVEAuthCookie="):]
+                with self.lock:
+                    info = self.tickets.get(ticket)
+                return str(info["user"]) if info else ""
+        return ""
 
     # -- read endpoints ----------------------------------------------------
 
@@ -309,6 +328,73 @@ class FakePve:
         with self.lock:
             guest = self._require_guest(node, gtype, vmid)
             return {"status": guest.get("status", "stopped"), "vmid": int(vmid), "name": guest.get("name", "")}
+
+    def guest_config_update(self, node: str, gtype: str, vmid: int, params: dict, auth_user: str = "") -> None:
+        """Apply a config update and enforce the Proxmox root@pam-only checks."""
+        with self.lock:
+            self._require_node(node)
+            guest = self._require_guest(node, gtype, vmid)
+            if self.fail_next_config_update:
+                message = self.fail_next_config_update
+                self.fail_next_config_update = None
+                raise FakeApiError(message, 500)
+            config = guest.setdefault("config", {})
+            values = {str(k): str(v) for k, v in params.items() if k != "delete"}
+            delete_keys = [part.strip() for part in str(params.get("delete") or "").split(",") if part.strip()]
+            touched = list(values) + delete_keys
+            if auth_user != "root@pam":
+                if gtype == "lxc":
+                    if "features" in values or "features" in delete_keys:
+                        feature_value = values.get("features", config.get("features", ""))
+                        names = [p.split("=", 1)[0].strip() for p in str(feature_value).split(",") if p.strip()]
+                        unprivileged = str(config.get("unprivileged") or "").strip().lower() in ("1", "true", "yes", "on")
+                        if any(name != "nesting" or not unprivileged for name in names) or not names:
+                            raise FakeApiError(
+                                "Permission check failed (changing feature flags (except nesting) is only allowed for root@pam)",
+                                403,
+                            )
+                    for key in touched:
+                        current = str(values.get(key, config.get(key, "")))
+                        if re.fullmatch(r"(?:mp|unused)\d+", key) and current.split(",", 1)[0].strip().startswith("/"):
+                            raise FakeApiError(
+                                "Permission check failed (mount point type bind is only allowed for root@pam)",
+                                403,
+                            )
+                        if re.fullmatch(r"dev\d+", key):
+                            raise FakeApiError(
+                                "Permission check failed (configuring device passthrough is only allowed for root@pam)",
+                                403,
+                            )
+                elif gtype == "qemu":
+                    for key in touched:
+                        current = str(values.get(key, config.get(key, "")))
+                        if key in ("arch", "args"):
+                            raise FakeApiError(f"only root can set '{key}' config", 403)
+                        if re.fullmatch(r"hostpci\d+", key) and not re.search(r"(?:^|,)\s*mapping=", current):
+                            raise FakeApiError("only root can set 'hostpci' config", 403)
+                        if re.fullmatch(r"usb\d+", key) and not re.search(r"(?:^|,)\s*mapping=", current) and not re.fullmatch(r"(?:host=)?spice", current, re.I):
+                            raise FakeApiError("only root can set 'usb' config", 403)
+                        if re.fullmatch(r"serial\d+", key) and current != "socket":
+                            raise FakeApiError("only root can set 'serial' config", 403)
+                if "hookscript" in touched:
+                    raise FakeApiError(
+                        "Permission check failed (changing the hookscript is only allowed for root@pam)",
+                        403,
+                    )
+            for key in delete_keys:
+                config.pop(key, None)
+            for key, value in values.items():
+                config[key] = value
+            self.config_updates.append(
+                {
+                    "node": node,
+                    "gtype": gtype,
+                    "vmid": int(vmid),
+                    "values": dict(values),
+                    "delete": list(delete_keys),
+                    "auth_user": auth_user,
+                }
+            )
 
     def task_status(self, upid: str) -> dict:
         with self.lock:
@@ -546,9 +632,15 @@ class FakePve:
                 failure = self.fail_next_remote_migrate
                 if failure:
                     self.fail_next_remote_migrate = None
+                    exitstatus = self.fail_next_remote_migrate_exitstatus or failure
+                    self.fail_next_remote_migrate_exitstatus = None
                     self._log(upid, f"ERROR: {failure}")
-                    self._log(upid, f"TASK ERROR: {failure}")
-                    self._finish(upid, failure)
+                    if exitstatus != failure:
+                        self._log(upid, f"ERROR: migration aborted (duration 00:00:01): {failure}")
+                        self._log(upid, f"TASK ERROR: {exitstatus}")
+                    else:
+                        self._log(upid, f"TASK ERROR: {failure}")
+                    self._finish(upid, exitstatus)
                     return
             if gtype == "qemu" and online:
                 self._log(upid, "INFO: live migration - guest stays running during memory copy")
@@ -672,7 +764,7 @@ class FakePve:
 
     # -- routing -----------------------------------------------------------
 
-    def handle_api(self, method: str, segs: list[str], query: dict, params: dict):
+    def handle_api(self, method: str, segs: list[str], query: dict, params: dict, auth_user: str = ""):
         if method == "GET":
             if segs == ["version"]:
                 return dict(self.version_info)
@@ -704,6 +796,10 @@ class FakePve:
                 return self.guest_action(segs[1], segs[2], int(segs[3]), segs[5])
             if len(segs) == 5 and segs[0] == "nodes" and segs[2] in ("qemu", "lxc") and segs[4] == "remote_migrate":
                 return self.remote_migrate(segs[1], segs[2], int(segs[3]), params)
+        elif method == "PUT":
+            if len(segs) == 5 and segs[0] == "nodes" and segs[2] in ("qemu", "lxc") and segs[4] == "config":
+                self.guest_config_update(segs[1], segs[2], int(segs[3]), params, auth_user)
+                return None
         raise FakeApiError("not found", 404)
 
     # -- HTTPS server ------------------------------------------------------
@@ -760,7 +856,7 @@ class FakePve:
                     self._err("authentication failure", 401)
                     return
                 try:
-                    data = fake.handle_api(method, segs, query, params)
+                    data = fake.handle_api(method, segs, query, params, fake.auth_user(method, self.headers))
                     self._ok(data)
                 except FakeApiError as exc:
                     self._err(str(exc), exc.status)
@@ -773,6 +869,9 @@ class FakePve:
 
             def do_POST(self):
                 self._dispatch("POST")
+
+            def do_PUT(self):
+                self._dispatch("PUT")
 
             def do_DELETE(self):
                 self._dispatch("DELETE")

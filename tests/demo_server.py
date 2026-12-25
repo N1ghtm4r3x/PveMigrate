@@ -28,10 +28,19 @@ from tests.test_migration import (  # noqa: E402
 )
 
 
+TARGET_ROOT_PASSWORD = "demo-target-root-pass"
+
+
 def build_demo(sandbox: Path):
+    docker_host = ct_guest(102, "docker-host", "pve1", status="running", maxdisk=12 * GB)
+    docker_host["config"].update({
+        "features": "keyctl=1,nesting=1",
+        "mp0": "/mnt/data,mp=/data",
+    })
     source_guests = [
         vm_guest(100, "web-01", "pve1", status="running", maxdisk=32 * GB),
         ct_guest(101, "postgres", "pve2", status="running", bridge="vmbr1", maxdisk=8 * GB),
+        docker_host,
         vm_guest(105, "legacy-app", "pve1", status="stopped", maxdisk=16 * GB),
     ]
     target_guests = [vm_guest(105, "old-legacy", "pve3", status="stopped", maxdisk=16 * GB)]
@@ -55,6 +64,8 @@ def build_demo(sandbox: Path):
         guests=target_guests,
         storages=storages_for(["pve3"], backup_avail=60 * GB, disk_avail=180 * GB),
         networks={"pve3": ["vmbr0"]},
+        username="root@pam",
+        password=TARGET_ROOT_PASSWORD,
         tokens={TOKEN_ID: TOKEN_SECRET},
     )
     return source, target
@@ -100,12 +111,14 @@ def main(argv=None) -> int:
             "url": target.base_url,
             "token_id": TOKEN_ID,
             "token_secret": TOKEN_SECRET,
+            "root_password": TARGET_ROOT_PASSWORD,
             "auth": "token",
             "topology": "Single node, 1 node",
         },
         "guests": [
             {"vmid": 100, "type": "qemu", "name": "web-01", "node": "pve1", "expected": "success with live migration; source kept stopped"},
             {"vmid": 101, "type": "lxc", "name": "postgres", "node": "pve2", "expected": "success with restart migration; vmbr1 mapped to target vmbr0"},
+            {"vmid": 102, "type": "lxc", "name": "docker-host", "node": "pve1", "expected": "blocked until 'Temporarily remove settings that need root@pam' is on; then offline move with remove and restore steps"},
             {"vmid": 105, "type": "qemu", "name": "legacy-app", "node": "pve1", "expected": "VMID conflict with old-legacy; use 106"},
         ],
     }
@@ -125,7 +138,7 @@ def main(argv=None) -> int:
     print("PveMigrate demo is starting", flush=True)
     print(f"  App:          {info['app_url']}", flush=True)
     print(f"  Source fake:  {source.base_url}  (root@pam / demo-source-pass)", flush=True)
-    print(f"  Target fake:  {target.base_url}  ({TOKEN_ID} / {TOKEN_SECRET})", flush=True)
+    print(f"  Target fake:  {target.base_url}  ({TOKEN_ID} / {TOKEN_SECRET}; root@pam restore password: {TARGET_ROOT_PASSWORD})", flush=True)
     print(f"  Info file:    {args.info_file}", flush=True)
     try:
         return app.wait()

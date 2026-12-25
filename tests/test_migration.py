@@ -300,7 +300,9 @@ class ConnectionAndPreflightTests(MigrationTestBase):
             "target_bridge": "vmbr0",
             "start_after": True,
             "delete_source": False,
+            "remove_root_only": False,
         })
+        self.assertEqual(plan["root_only"], [])
         self.assertEqual(plan["guest"]["bridges"], ["vmbr0"])
         self.assertEqual(plan["guest"]["nic_count"], 1)
         self.assertIsNone(plan["target_conflict"])
@@ -657,6 +659,204 @@ class ConnectionAndPreflightTests(MigrationTestBase):
         self.assertIn("source_delete", _codes(delete["warnings"]))
         self.assertNotIn("source_kept", _codes(delete["notices"]))
         self.assertTrue(delete["effective"]["delete_source"])
+
+
+    def test_preflight_blocks_root_only_lxc_settings(self):
+        source = self.default_source(
+            guests=[
+                ct_guest(110, "docker-ct", "pve1", config={
+                    "features": "keyctl=1,nesting=1",
+                    "unprivileged": 1,
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                }),
+                ct_guest(111, "nest-ct", "pve1", config={
+                    "features": "nesting=1",
+                    "unprivileged": 1,
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                }),
+                ct_guest(112, "priv-ct", "pve1", config={
+                    "features": "nesting=1",
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                }),
+                ct_guest(113, "mount-ct", "pve1", config={
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                    "mp0": "/mnt/data,mp=/data",
+                    "mp1": "local-lvm:vm-113-disk-1,mp=/srv,size=8G",
+                    "mp2": "volume=/mnt/extra,mp=/extra",
+                }),
+                ct_guest(114, "dev-ct", "pve1", config={
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                    "dev0": "/dev/dri/renderD128",
+                    "hookscript": "local:snippets/hook.sh",
+                }),
+            ]
+        )
+        target = self.default_target()
+        self.start_servers(source, target)
+        s, t = self.cfg(source), self.cfg(target, mode="token")
+
+        plan = preflight(self.request(s, t, vmid=110, gtype="lxc"))
+        self.assertFalse(plan["ok"])
+        issue = next(item for item in plan["errors"] if item["code"] == "lxc_root_only_features")
+        self.assertIn("keyctl", issue["message"])
+        self.assertNotIn("nesting", issue["message"])
+        self.assertIn("nesting", issue["hint"])
+
+        plan = preflight(self.request(s, t, vmid=111, gtype="lxc"))
+        self.assertTrue(plan["ok"], plan["errors"])
+
+        plan = preflight(self.request(s, t, vmid=112, gtype="lxc"))
+        self.assertFalse(plan["ok"])
+        issue = next(item for item in plan["errors"] if item["code"] == "lxc_root_only_features")
+        self.assertIn("privileged", issue["message"].lower())
+
+        plan = preflight(self.request(s, t, vmid=113, gtype="lxc"))
+        self.assertFalse(plan["ok"])
+        issue = next(item for item in plan["errors"] if item["code"] == "lxc_root_only_mounts")
+        self.assertIn("'mp0'", issue["message"])
+        self.assertIn("'mp2'", issue["message"])
+        self.assertNotIn("'mp1'", issue["message"])
+
+        plan = preflight(self.request(s, t, vmid=114, gtype="lxc"))
+        self.assertFalse(plan["ok"])
+        codes = _codes(plan["errors"])
+        self.assertIn("lxc_root_only_devices", codes)
+        self.assertIn("root_only_hookscript", codes)
+
+    def test_preflight_blocks_root_only_qemu_settings(self):
+        source = self.default_source(
+            guests=[
+                vm_guest(120, "settings-vm", "pve1", config={
+                    "net0": "virtio=AA:BB:CC:DD:EE:01,bridge=vmbr0",
+                    "args": "-cpu host",
+                    "arch": "x86_64",
+                    "hookscript": "local:snippets/hook.sh",
+                }),
+                vm_guest(121, "device-vm", "pve1", config={
+                    "net0": "virtio=AA:BB:CC:DD:EE:02,bridge=vmbr0",
+                    "hostpci0": "0000:01:00,pcie=1",
+                    "usb0": "host=1-1",
+                    "serial0": "/dev/ttyS0",
+                }),
+                vm_guest(122, "mapped-vm", "pve1", config={
+                    "net0": "virtio=AA:BB:CC:DD:EE:03,bridge=vmbr0",
+                    "hostpci0": "mapping=gpu,pcie=1",
+                    "usb0": "mapping=usb1",
+                    "serial0": "socket",
+                }),
+            ]
+        )
+        target = self.default_target()
+        self.start_servers(source, target)
+        s, t = self.cfg(source), self.cfg(target, mode="token")
+
+        plan = preflight(self.request(s, t, vmid=120))
+        self.assertFalse(plan["ok"])
+        codes = _codes(plan["errors"])
+        self.assertIn("qemu_root_only_config", codes)
+        self.assertIn("root_only_hookscript", codes)
+        issue = next(item for item in plan["errors"] if item["code"] == "qemu_root_only_config")
+        self.assertIn("'args'", issue["message"])
+        self.assertIn("'arch'", issue["message"])
+
+        plan = preflight(self.request(s, t, vmid=121))
+        self.assertFalse(plan["ok"])
+        issue = next(item for item in plan["errors"] if item["code"] == "qemu_local_devices")
+        for name in ("'hostpci0'", "'usb0'", "'serial0'"):
+            self.assertIn(name, issue["message"])
+
+        plan = preflight(self.request(s, t, vmid=122))
+        self.assertTrue(plan["ok"], plan["errors"])
+
+
+    def test_preflight_remove_root_only_requires_credentials(self):
+        source = self.default_source(
+            guests=[
+                ct_guest(110, "docker-ct", "pve1", config={
+                    "features": "keyctl=1,nesting=1",
+                    "unprivileged": 1,
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                }),
+            ]
+        )
+        source.tokens = {TOKEN_ID: TOKEN_SECRET}
+        target = self.default_target()
+        self.start_servers(source, target)
+        s, t = self.cfg(source), self.cfg(target, mode="token")
+
+        plan = preflight(self.request(s, t, vmid=110, gtype="lxc"))
+        self.assertEqual(_codes(plan["errors"]), ["lxc_root_only_features"])
+        self.assertEqual(_codes(plan["root_only"]), ["lxc_root_only_features"])
+
+        plan = preflight(self.request(s, t, vmid=110, gtype="lxc", remove_root_only=True))
+        self.assertEqual(_codes(plan["errors"]), ["root_restore_target_auth"])
+        self.assertTrue(plan["effective"]["remove_root_only"])
+        self.assertNotIn("root_only_removed", _codes(plan["warnings"]))
+
+        plan = preflight(self.request(
+            s, {**t, "restore_password": "wrong"}, vmid=110, gtype="lxc", remove_root_only=True
+        ))
+        self.assertEqual(_codes(plan["errors"]), ["root_restore_target_auth"])
+        self.assertIn("rejected", plan["errors"][0]["title"])
+
+        plan = preflight(self.request(
+            s, {**t, "restore_username": "admin@pve", "restore_password": "secret"},
+            vmid=110, gtype="lxc", remove_root_only=True,
+        ))
+        self.assertEqual(_codes(plan["errors"]), ["root_restore_target_auth"])
+        self.assertIn("root@pam", plan["errors"][0]["title"])
+
+        plan = preflight(self.request(
+            s, {**t, "restore_username": "", "restore_password": "secret"},
+            vmid=110, gtype="lxc", remove_root_only=True,
+        ))
+        self.assertEqual(_codes(plan["errors"]), ["root_restore_target_auth"])
+        self.assertIn("needed", plan["errors"][0]["title"])
+
+        plan = preflight(self.request(
+            self.cfg(source, mode="token"), {**t, "restore_password": "secret"},
+            vmid=110, gtype="lxc", remove_root_only=True,
+        ))
+        self.assertEqual(_codes(plan["errors"]), ["root_restore_source_auth"])
+
+    def test_preflight_remove_root_only_with_credentials(self):
+        source = self.default_source(
+            guests=[
+                ct_guest(110, "docker-ct", "pve1", config={
+                    "features": "keyctl=1,nesting=1",
+                    "unprivileged": 1,
+                    "hookscript": "local:snippets/hook.sh",
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                }),
+                ct_guest(111, "plain-ct", "pve1"),
+            ]
+        )
+        target = self.default_target()
+        self.start_servers(source, target)
+        s, t = self.cfg(source), self.cfg(target, mode="token")
+
+        plan = preflight(self.request(
+            s, {**t, "restore_password": "secret"}, vmid=110, gtype="lxc", remove_root_only=True
+        ))
+        self.assertTrue(plan["ok"], plan["errors"])
+        self.assertTrue(plan["effective"]["remove_root_only"])
+        self.assertEqual(_codes(plan["warnings"]), ["root_only_removed"])
+        self.assertIn("container feature flags 'keyctl'", plan["warnings"][0]["message"])
+        self.assertIn("hookscript", plan["warnings"][0]["message"])
+        self.assertIn("Copy the hookscript file", plan["warnings"][0]["hint"])
+        notice_codes = _codes(plan["notices"])
+        self.assertIn("source_cold", notice_codes)
+        self.assertNotIn("source_live", notice_codes)
+        self.assertNotIn("source_restart", notice_codes)
+        cold = next(item for item in plan["notices"] if item["code"] == "source_cold")
+        self.assertIn("started on the target", cold["message"])
+
+        # A guest without restricted settings needs no extra password.
+        plan = preflight(self.request(s, t, vmid=111, gtype="lxc", remove_root_only=True))
+        self.assertTrue(plan["ok"], plan["errors"])
+        self.assertFalse(plan["effective"]["remove_root_only"])
+        self.assertEqual(plan["root_only"], [])
+        self.assertNotIn("root_only_removed", _codes(plan["warnings"]))
 
 
 class MigrationJobTests(MigrationTestBase):
@@ -1091,6 +1291,185 @@ class MigrationJobTests(MigrationTestBase):
         self.assertEqual(steps["migrate"], "done")
         self.assertEqual(steps["start"], "done")
         self.assertEqual(steps["verify"], "failed")
+
+    def test_root_only_ct_failure_reports_real_error_and_hint(self):
+        source = self.default_source()
+        target = self.default_target()
+        self.start_servers(source, target)
+        specific = (
+            "error - tunnel command '{\"conf\":\"features: keyctl=1,nesting=1\\n\",\"cmd\":\"config\"}' "
+            "failed - failed to handle 'config' command - 403 Permission check failed "
+            "(changing feature flags (except nesting) is only allowed for root@pam)"
+        )
+        source.fail_next_remote_migrate = specific
+        source.fail_next_remote_migrate_exitstatus = "migration aborted"
+        _, _, job = self._job(source, target, vmid=101, gtype="lxc")
+        self.assertEqual(job["status"], "failed")
+        error = job["error"]
+        self.assertEqual(error["title"], "Migration failed")
+        self.assertEqual(
+            error["message"],
+            "403 Permission check failed (changing feature flags (except nesting) is only allowed for root@pam)",
+        )
+        self.assertIn("root@pam", error["hint"])
+        self.assertIn("feature", error["hint"].lower())
+        self.assertIn("nesting", error["hint"])
+        self.assertFalse(error["source_restarted"])
+        self.assertTrue(any("still running on pve1" in note for note in error["notes"]))
+        self.assertEqual(source._find_guest(101)["status"], "running")
+
+    def test_ct_remove_and_restore_root_only_settings(self):
+        target_pass = "target-root-pass-91"
+        source = self.default_source(
+            guests=[
+                ct_guest(110, "docker-ct", "pve1", config={
+                    "features": "keyctl=1,nesting=1",
+                    "unprivileged": 1,
+                    "mp0": "/mnt/data,mp=/data",
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                }),
+            ]
+        )
+        target = self.default_target(password=target_pass)
+        self.start_servers(source, target)
+        s = self.cfg(source)
+        t = {
+            **self.cfg(target, mode="token"),
+            "restore_username": "root@pam",
+            "restore_password": target_pass,
+        }
+        manager = JobManager()
+        created = manager.create(self.request(s, t, vmid=110, gtype="lxc", remove_root_only=True))
+        self.assertEqual(
+            [step["id"] for step in created["steps"]],
+            ["shutdown", "unset", "migrate", "restore", "start", "verify"],
+        )
+        job = self.wait_job(manager, created["id"])
+        self.assertEqual(job["status"], "success", json.dumps(job["error"], indent=2))
+        result = job["result"]
+        self.assertTrue(result["running"])
+        self.assertTrue(result["settings_removed"])
+        self.assertTrue(result["target_settings_restored"])
+        self.assertTrue(result["source_settings_restored"])
+        self.assertTrue(result["source_kept"])
+        steps = {step["id"]: step for step in job["steps"]}
+        self.assertEqual(steps["shutdown"]["state"], "done")
+        self.assertEqual(steps["unset"]["state"], "done")
+        self.assertIn("feature flags 'keyctl'", steps["unset"]["detail"])
+        self.assertEqual(steps["migrate"]["state"], "done")
+        self.assertEqual(steps["restore"]["state"], "done")
+        self.assertEqual(steps["start"]["state"], "done")
+        record = source.remote_migrations[-1]
+        self.assertFalse(record["online"])
+        self.assertFalse(record["restart"])
+
+        src_guest = source._find_guest(110)
+        tgt_guest = target._find_guest(110)
+        self.assertEqual(src_guest["status"], "stopped")
+        self.assertEqual(tgt_guest["status"], "running")
+        for guest in (src_guest, tgt_guest):
+            self.assertEqual(guest["config"]["features"], "keyctl=1,nesting=1")
+            self.assertEqual(guest["config"]["mp0"], "/mnt/data,mp=/data")
+
+        self.assertEqual([u["auth_user"] for u in source.config_updates], ["root@pam", "root@pam"])
+        self.assertEqual(source.config_updates[0]["values"], {"features": "nesting=1"})
+        self.assertEqual(source.config_updates[0]["delete"], ["mp0"])
+        self.assertEqual([u["auth_user"] for u in target.config_updates], ["root@pam"])
+        self.assertEqual(
+            target.config_updates[0]["values"],
+            {"features": "keyctl=1,nesting=1", "mp0": "/mnt/data,mp=/data"},
+        )
+        self.assertNotIn(target_pass, json.dumps(job))
+
+    def test_root_only_migration_failure_restores_source(self):
+        source = self.default_source(
+            guests=[
+                ct_guest(110, "docker-ct", "pve1", config={
+                    "features": "keyctl=1,nesting=1",
+                    "unprivileged": 1,
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                }),
+            ]
+        )
+        target = self.default_target()
+        self.start_servers(source, target)
+        source.fail_next_remote_migrate_immediate = "cannot remote-migrate CT: storage error"
+        s = self.cfg(source)
+        t = {**self.cfg(target, mode="token"), "restore_password": "secret"}
+        manager = JobManager()
+        created = manager.create(self.request(s, t, vmid=110, gtype="lxc", remove_root_only=True))
+        job = self.wait_job(manager, created["id"])
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(job["error"]["title"], "Migration did not start")
+        self.assertEqual(job["error"]["step"], "migrate")
+        steps = {step["id"]: step for step in job["steps"]}
+        self.assertEqual(steps["unset"]["state"], "done")
+        self.assertEqual(steps["restore"]["state"], "skipped")
+        src_guest = source._find_guest(110)
+        self.assertEqual(src_guest["status"], "running")
+        self.assertEqual(src_guest["config"]["features"], "keyctl=1,nesting=1")
+        self.assertTrue(job["error"]["source_restarted"])
+
+    def test_restore_failure_restores_source_and_reports_target(self):
+        source = self.default_source(
+            guests=[
+                ct_guest(110, "docker-ct", "pve1", config={
+                    "features": "keyctl=1,nesting=1",
+                    "unprivileged": 1,
+                    "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                }),
+            ]
+        )
+        target = self.default_target()
+        self.start_servers(source, target)
+        target.fail_next_config_update = (
+            "Permission check failed (changing feature flags (except nesting) is only allowed for root@pam)"
+        )
+        s = self.cfg(source)
+        t = {**self.cfg(target, mode="token"), "restore_password": "secret"}
+        manager = JobManager()
+        created = manager.create(self.request(s, t, vmid=110, gtype="lxc", remove_root_only=True))
+        job = self.wait_job(manager, created["id"])
+        self.assertEqual(job["status"], "failed")
+        error = job["error"]
+        self.assertEqual(error["title"], "Could not restore guest settings")
+        self.assertEqual(error["step"], "restore")
+        self.assertIn("root@pam", error["hint"])
+        self.assertTrue(any("does not have the removed settings" in note for note in error["notes"]))
+        self.assertTrue(any("saved values are in the log" in note for note in error["notes"]))
+        src_guest = source._find_guest(110)
+        self.assertEqual(src_guest["status"], "running")
+        self.assertEqual(src_guest["config"]["features"], "keyctl=1,nesting=1")
+        tgt_guest = target._find_guest(110)
+        self.assertEqual(tgt_guest["status"], "stopped")
+        self.assertNotIn("keyctl", tgt_guest["config"].get("features", ""))
+
+    def test_qemu_remove_and_restore_root_only_settings(self):
+        source = self.default_source(
+            guests=[
+                vm_guest(120, "args-vm", "pve1", config={
+                    "net0": "virtio=AA:BB:CC:DD:EE:20,bridge=vmbr0",
+                    "args": "-cpu host",
+                    "hookscript": "local:snippets/hook.sh",
+                }),
+            ]
+        )
+        target = self.default_target()
+        self.start_servers(source, target)
+        s = self.cfg(source)
+        t = {**self.cfg(target, mode="token"), "restore_password": "secret"}
+        manager = JobManager()
+        created = manager.create(self.request(s, t, vmid=120, gtype="qemu", remove_root_only=True))
+        job = self.wait_job(manager, created["id"])
+        self.assertEqual(job["status"], "success", json.dumps(job["error"], indent=2))
+        record = source.remote_migrations[-1]
+        self.assertFalse(record["online"])
+        tgt_guest = target._find_guest(120)
+        src_guest = source._find_guest(120)
+        self.assertEqual(tgt_guest["status"], "running")
+        for guest in (src_guest, tgt_guest):
+            self.assertEqual(guest["config"]["args"], "-cpu host")
+            self.assertEqual(guest["config"]["hookscript"], "local:snippets/hook.sh")
 
     def test_concurrent_job_for_same_guest_is_blocked(self):
         source = self.default_source()

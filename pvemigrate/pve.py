@@ -337,6 +337,9 @@ class PveClient:
     def _post(self, path: str, data: dict | None = None):
         return self._raw_request("POST", path, data=data or {})
 
+    def _put(self, path: str, data: dict | None = None):
+        return self._raw_request("PUT", path, data=data or {})
+
     # -- paths --------------------------------------------------------------
 
     @staticmethod
@@ -364,6 +367,21 @@ class PveClient:
     def guest_config(self, node: str, guest_type: str, vmid: int) -> dict:
         data = self._get(f"/nodes/{self._seg(node)}/{self._seg(guest_type)}/{int(vmid)}/config")
         return data if isinstance(data, dict) else {}
+
+    def set_guest_config(
+        self,
+        node: str,
+        guest_type: str,
+        vmid: int,
+        *,
+        values: dict | None = None,
+        delete: list[str] | None = None,
+    ):
+        """Set or delete guest config keys. The guest must be stopped for direct changes."""
+        data = {str(key): str(value) for key, value in (values or {}).items()}
+        if delete:
+            data["delete"] = ",".join(str(item) for item in delete)
+        return self._put(f"/nodes/{self._seg(node)}/{self._seg(guest_type)}/{int(vmid)}/config", data)
 
     def guest_status(self, node: str, guest_type: str, vmid: int) -> dict:
         data = self._get(f"/nodes/{self._seg(node)}/{self._seg(guest_type)}/{int(vmid)}/status/current")

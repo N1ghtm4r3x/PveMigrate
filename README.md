@@ -91,7 +91,32 @@ All guest disks go to the one **Disk storage on target** you choose. All guest n
 
 By default, Proxmox keeps the source guest on the source node in a stopped state after a successful move. Turn on **Delete the source guest after success** to pass `delete=1`; Proxmox then removes the source guest and its disks as part of the migration. The confirmation dialog shows this clearly.
 
-If the move fails, PveMigrate checks the source guest. If the guest was running and is now stopped, PveMigrate tries to start it again. If the target has a migrated copy, the error view tells you. PveMigrate never force-stops the source guest.
+If the move fails, PveMigrate checks the source guest. If the guest was running and is now stopped, PveMigrate tries to start it again. If the target has a migrated copy, the error view tells you. PveMigrate never force-stops the source guest. If PveMigrate removed restricted settings for the move, it tries to restore them on the source before it starts the guest again.
+
+### Settings that need root@pam
+
+Proxmox only lets a `root@pam` password session set some guest settings. An API token cannot set them, even with Administrator rights on `/`. These settings are:
+
+- Container feature flags other than `nesting`, or any feature flag on a privileged container.
+- Bind mounts, device mounts, container device passthrough (`devN`), and container `unusedN` host paths.
+- VM settings `args` and `arch`, raw `hostpciN` or `usbN` host devices, and real `serialN` devices.
+- Hookscripts on a VM or container.
+
+By default, PveMigrate blocks the move and lists the settings it found. You can turn on **Temporarily remove settings that need root@pam**. PveMigrate then:
+
+1. shuts the guest down (if it is running);
+2. removes the listed settings on the source;
+3. migrates the guest offline;
+4. restores the settings on the target, before it starts the guest;
+5. starts the guest on the target (when **Start the guest on the target** is on);
+6. restores the settings on the source copy, when the source copy is kept.
+
+This option makes the move offline, even for a running VM. It needs:
+
+- a source connection with the user name `root@pam` and its password (not an API token, and not another user with Administrator rights);
+- the target user name (`root@pam`) and password, entered in the fields under the option. The fields show only when the option is on. The migration itself still uses the target API token.
+
+The job view shows **Remove restricted settings** and **Restore guest settings** steps. If `root@pam` uses two-factor sign-in on either host, the password sign-in through the API fails; remove the settings by hand instead. For hookscripts, copy the script file to the target first. The saved values are written to the job log, so you can add them by hand if a restore fails.
 
 ## What is not supported
 
@@ -103,9 +128,10 @@ If the move fails, PveMigrate checks the source guest. If the guest was running 
 - Replacing an existing target guest. Choose a free VM ID instead.
 - Choosing individual disk mappings or keeping different source bridges separate. Native remote migration is used with one target storage and one target bridge for the whole guest.
 - Guests with local-only resources that Proxmox cannot migrate (for example physical PCI/USB passthrough, local ISOs, or other non-migratable devices). Proxmox reports the exact problem in the task log; PveMigrate shows the message and a hint.
+- Guest settings that Proxmox only lets a `root@pam` password session set on the target, unless you turn on **Temporarily remove settings that need root@pam** (see above).
 - Proxmox host versions older than 7.3. A 9.3 source cannot migrate to a target older than 9.3.
 
-PveMigrate turns common Proxmox errors into hints: HA, replication, target version, missing storage or bridge, storage space, permission denied, certificate or fingerprint problems, an unreachable target address, existing VMID, target token rejection, and local-only resources.
+PveMigrate turns common Proxmox errors into hints: HA, replication, target version, missing storage or bridge, storage space, permission denied, root-only guest settings, certificate or fingerprint problems, an unreachable target address, existing VMID, target token rejection, and local-only resources.
 
 ## Security notes
 
@@ -134,12 +160,12 @@ python3 tests/demo_server.py --host 127.0.0.1 --port 3000
 Demo details are written to `/tmp/pvemigrate-demo-info.json`:
 
 - Source fake: cluster with two nodes, password sign-in (`root@pam` / `demo-source-pass`).
-- Target fake: single node, API token `root@pam!pve-migrate` / `11111111-2222-3333-4444-555555555555`.
-- Guests: `web-01` (VM 100, running), `postgres` (CT 101, running on `vmbr1`), `legacy-app` (VM 105, conflict with target `old-legacy`, use VM ID 106).
+- Target fake: single node, API token `root@pam!pve-migrate` / `11111111-2222-3333-4444-555555555555`. The target `root@pam` password is `demo-target-root-pass` (used only for the remove-and-restore option).
+- Guests: `web-01` (VM 100, running), `postgres` (CT 101, running on `vmbr1`), `docker-host` (CT 102, running, has `features: keyctl=1,nesting=1` and a bind mount `mp0`), `legacy-app` (VM 105, conflict with target `old-legacy`, use VM ID 106).
 - Use `--fail-next-migrate "unable to create image: No space left on device"` to test the failure view. The first simulated migration task then fails once.
 
 ## Verification limits
 
-Backend and HTTP tests run against the fake Proxmox API, not against real Proxmox hosts. The fake follows the documented `remote_migrate` parameters and Proxmox source behaviour (target endpoint format, token requirement, certificate fingerprint, `online` / `restart` / `delete`, target storage and bridge checks), but it cannot prove behaviour on your Proxmox versions, storage drivers, or network.
+Backend and HTTP tests run against the fake Proxmox API, not against real Proxmox hosts. The fake follows the documented `remote_migrate` parameters and Proxmox source behaviour (target endpoint format, token requirement, certificate fingerprint, `online` / `restart` / `delete`, target storage and bridge checks, and the `root@pam`-only config checks), but it cannot prove behaviour on your Proxmox versions, storage drivers, or network. The remove-and-restore option has not been tested on a real Proxmox host.
 
 Before you use PveMigrate on important guests, test it with a disposable VM or container on your hosts. If Proxmox rejects a request or the task fails, read the live log in the job view and the Proxmox task log; the hint explains what to try next.

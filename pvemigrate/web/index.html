@@ -289,6 +289,23 @@
                 <input type="checkbox" data-el="delete-source">
                 <span><strong>Delete the source guest after success</strong><small>Proxmox removes the source guest and its disks after a successful migration. Leave off to keep a stopped copy on the source.</small></span>
               </label>
+              <label class="check" data-el="remove-root-only-row" hidden>
+                <input type="checkbox" data-el="remove-root-only">
+                <span><strong>Temporarily remove settings that need root@pam</strong><small>Shuts the guest down, removes these settings before the move, and restores them on the target before it starts. Needs root@pam password sign-in on the source and the target. This makes the move offline.</small></span>
+              </label>
+              <div data-el="restore-auth-row" hidden>
+                <div class="field-row">
+                  <div class="field">
+                    <label for="target-restore-username">Target user name</label>
+                    <input id="target-restore-username" data-el="restore-username" type="text" value="root@pam" autocomplete="off" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="target-restore-password">Target password</label>
+                    <input id="target-restore-password" data-el="restore-password" type="password" autocomplete="off" spellcheck="false">
+                  </div>
+                </div>
+                <p class="field-hint">Proxmox accepts only root@pam for these settings. PveMigrate uses these fields only to restore the removed settings on the target. The migration still uses the target API token.</p>
+              </div>
             </fieldset>
 
             <section class="preflight" aria-labelledby="preflight-heading" aria-live="polite">
