@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="Move Proxmox VE VMs and LXC containers between clusters and single nodes.">
+  <title>PveMigrate — move guests between Proxmox hosts</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 44 32" width="34" height="25" focusable="false">
+            <path d="M6 24 C 15 24, 16 8, 27 8" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"></path>
+            <path d="M26 2.5 L 39 8 L 27 14.5 Z" fill="currentColor"></path>
+            <circle cx="6" cy="24" r="4.2" fill="currentColor"></circle>
+          </svg>
+        </span>
+        <span class="brand-name">PveMigrate</span>
+      </div>
+      <p class="brand-tag">Move VMs and containers between Proxmox hosts.</p>
+      <p class="local-badge">
+        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+          <rect x="3" y="7" width="10" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"></rect>
+          <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.6"></path>
+        </svg>
+        Runs locally. Nothing is saved.
+      </p>
+    </header>
+
+    <nav class="journey" aria-label="Move progress">
+      <ol>
+        <li data-journey="connect" class="is-current" aria-current="step">
+          <span class="journey-num" data-journey-num>1</span>
+          <span class="journey-copy"><strong>Connect</strong><small>Both Proxmox hosts</small></span>
+        </li>
+        <li data-journey="select">
+          <span class="journey-num" data-journey-num>2</span>
+          <span class="journey-copy"><strong>Choose</strong><small>Guest and target</small></span>
+        </li>
+        <li data-journey="job">
+          <span class="journey-num" data-journey-num>3</span>
+          <span class="journey-copy"><strong>Move</strong><small>Migrate and start</small></span>
+        </li>
+      </ol>
+    </nav>
+
+    <main id="main" tabindex="-1">
+      <!-- ============================== STEP 1: CONNECT ============================== -->
+      <section id="view-connect" class="view" aria-labelledby="connect-title">
+        <header class="view-head hero">
+          <h1 id="connect-title">Move a VM or container between Proxmox hosts.</h1>
+          <p class="lede">Move a VM or container with Proxmox native migration. Proxmox copies the guest directly from one host to the other. No backup files and no SSH. It works between clusters and single nodes, and checks both sides before it changes anything.</p>
+        </header>
+
+        <div class="host-grid">
+          <article class="host-panel" id="host-source" data-side="source" aria-labelledby="source-heading">
+            <header class="host-heading">
+              <div>
+                <span class="side-badge">From</span>
+                <h2 id="source-heading">Source host</h2>
+              </div>
+              <span class="host-status" data-el="status">Not connected</span>
+            </header>
+
+            <form class="host-form" data-el="form" novalidate>
+              <div class="field">
+                <label for="source-url">Proxmox address</label>
+                <input id="source-url" data-field="url" type="text" inputmode="url" placeholder="https://192.168.1.10:8006" autocomplete="off" spellcheck="false" required>
+                <p class="field-hint">The address you use for the Proxmox web interface. Port 8006 is added if you leave it out.</p>
+              </div>
+
+              <fieldset class="auth-block">
+                <legend>Sign in with</legend>
+                <div class="segmented">
+                  <label><input type="radio" name="source-auth" value="password" checked data-field="auth_type"><span>Password</span></label>
+                  <label><input type="radio" name="source-auth" value="token" data-field="auth_type"><span>API token</span></label>
+                </div>
+              </fieldset>
+
+              <div class="auth-group" data-auth-group="password">
+                <div class="field-row">
+                  <div class="field">
+                    <label for="source-username">User name</label>
+                    <input id="source-username" data-field="username" type="text" value="root@pam" autocomplete="username" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="source-password">Password</label>
+                    <input id="source-password" data-field="password" type="password" autocomplete="current-password">
+                  </div>
+                </div>
+              </div>
+
+              <div class="auth-group" data-auth-group="token" hidden>
+                <div class="field">
+                  <label for="source-token-id">API token ID</label>
+                  <input id="source-token-id" data-field="token_id" type="text" placeholder="root@pam!pve-migrate" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="source-token-secret">API token secret</label>
+                  <input id="source-token-secret" data-field="token_secret" type="password" autocomplete="off" spellcheck="false">
+                </div>
+              </div>
+
+              <label class="check selfsigned-row" data-el="selfsigned-row">
+                <input type="checkbox" data-field="allow_self_signed">
+                <span><strong>Allow self-signed certificate</strong><small>Proxmox uses a self-signed certificate by default. Turn this on if you trust this network.</small></span>
+              </label>
+
+              <div class="inline-error" data-el="error" role="alert" hidden></div>
+              <button type="submit" class="btn btn-ink btn-block" data-el="connect">Connect source</button>
+            </form>
+
+            <div class="host-connected" data-el="connected" hidden>
+              <div class="connected-card">
+                <span class="connected-mark" aria-hidden="true">✓</span>
+                <div>
+                  <p class="connected-title">Connected to Proxmox VE <span data-el="version"></span></p>
+                  <p class="connected-meta" data-el="meta"></p>
+                  <p class="connected-url" data-el="endpoint"></p>
+                </div>
+              </div>
+              <p class="connected-note" data-el="connected-note"></p>
+              <button type="button" class="btn btn-text" data-el="edit">Edit connection</button>
+            </div>
+          </article>
+
+          <div class="route-divider" aria-hidden="true">
+            <span class="route-kicker">native</span>
+            <span class="route-track"></span>
+          </div>
+
+          <article class="host-panel" id="host-target" data-side="target" aria-labelledby="target-heading">
+            <header class="host-heading">
+              <div>
+                <span class="side-badge">To</span>
+                <h2 id="target-heading">Target host</h2>
+              </div>
+              <span class="host-status" data-el="status">Not connected</span>
+            </header>
+
+            <form class="host-form" data-el="form" novalidate>
+              <div class="field">
+                <label for="target-url">Proxmox address</label>
+                <input id="target-url" data-field="url" type="text" inputmode="url" placeholder="https://192.168.1.20:8006" autocomplete="off" spellcheck="false" required>
+                <p class="field-hint">The address you use for the Proxmox web interface. Port 8006 is added if you leave it out.</p>
+              </div>
+
+              <div class="auth-block target-token-block">
+                <p class="auth-title">Sign in with an API token</p>
+                <p class="field-hint">Proxmox remote migration always signs in to the target with an API token. Password sign-in is not supported for the target.</p>
+                <div class="field">
+                  <label for="target-token-id">API token ID</label>
+                  <input id="target-token-id" data-field="token_id" type="text" placeholder="root@pam!pve-migrate" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="target-token-secret">API token secret</label>
+                  <input id="target-token-secret" data-field="token_secret" type="password" autocomplete="off" spellcheck="false">
+                </div>
+              </div>
+
+              <label class="check selfsigned-row" data-el="selfsigned-row">
+                <input type="checkbox" data-field="allow_self_signed">
+                <span><strong>Allow self-signed certificate</strong><small>Proxmox uses a self-signed certificate by default. Turn this on if you trust this network.</small></span>
+              </label>
+
+              <details class="option-box" data-el="target-options">
+                <summary>
+                  <span>Connection options</span>
+                  <small>Optional target node address for migration</small>
+                </summary>
+                <p class="field-hint option-intro">The source node connects directly to the target API. PveMigrate uses the selected target node's IP address. Set an address here if the source nodes must use a different address, for example across NAT.</p>
+                <div class="option-grid">
+                  <div class="field">
+                    <label for="target-migrate-host">Node address for remote migration <span class="optional">optional</span></label>
+                    <input id="target-migrate-host" data-field="migrate_host" type="text" placeholder="Use target node IP" autocomplete="off" spellcheck="false">
+                  </div>
+                </div>
+                <p class="field-hint">Use the same API port as the target address. Leave this blank in most setups.</p>
+              </details>
+
+              <div class="inline-error" data-el="error" role="alert" hidden></div>
+              <button type="submit" class="btn btn-ink btn-block" data-el="connect">Connect target</button>
+            </form>
+
+            <div class="host-connected" data-el="connected" hidden>
+              <div class="connected-card">
+                <span class="connected-mark" aria-hidden="true">✓</span>
+                <div>
+                  <p class="connected-title">Connected to Proxmox VE <span data-el="version"></span></p>
+                  <p class="connected-meta" data-el="meta"></p>
+                  <p class="connected-url" data-el="endpoint"></p>
+                </div>
+              </div>
+              <p class="connected-note" data-el="connected-note"></p>
+              <button type="button" class="btn btn-text" data-el="edit">Edit connection</button>
+            </div>
+          </article>
+        </div>
+
+        <div class="connect-footer">
+          <p data-el="connect-summary">Connect both hosts to continue.</p>
+          <button type="button" class="btn btn-primary" id="btn-to-select" disabled>Choose a guest</button>
+        </div>
+      </section>
+
+      <!-- ============================== STEP 2: CHOOSE ============================== -->
+      <section id="view-select" class="view" aria-labelledby="select-title" hidden>
+        <header class="view-head">
+          <h1 id="select-title">Choose what to move</h1>
+          <p class="lede">Pick a guest on the source and where it should land on the target. PveMigrate checks both sides before it changes anything.</p>
+          <div class="route-summary" data-el="route-summary" aria-label="Connection summary"></div>
+        </header>
+
+        <div class="select-layout">
+          <section class="panel guest-panel" aria-labelledby="guest-heading">
+            <div class="panel-head">
+              <div>
+                <h2 id="guest-heading">Source guest</h2>
+                <p class="panel-sub" data-el="guest-sub"></p>
+              </div>
+              <button type="button" class="btn btn-text" data-el="edit-connections">Edit connections</button>
+            </div>
+            <label class="search-field">
+              <span class="sr-only">Search guests</span>
+              <input type="search" data-el="guest-search" placeholder="Search by name, ID, or node" autocomplete="off" spellcheck="false">
+            </label>
+            <div class="guest-list" data-el="guest-list" role="group" aria-label="Source guests"></div>
+            <p class="empty-note" data-el="guest-empty" hidden>No guests match that search.</p>
+            <p class="empty-note" data-el="guest-none" hidden>No VMs or containers were found on the source. Templates are not shown.</p>
+          </section>
+
+          <section class="panel landing-panel" aria-labelledby="landing-heading">
+            <div class="panel-head">
+              <div>
+                <h2 id="landing-heading">Landing on the target</h2>
+                <p class="panel-sub">Proxmox creates a new guest on the target. It cannot replace an existing guest.</p>
+              </div>
+            </div>
+
+            <div class="landing-grid">
+              <div class="field">
+                <label for="target-node">Target node</label>
+                <select id="target-node" data-el="target-node"></select>
+                <p class="field-hint" data-el="target-node-hint"></p>
+              </div>
+              <div class="field">
+                <label for="target-vmid">Target VM ID</label>
+                <div class="input-row">
+                  <input id="target-vmid" data-el="target-vmid" type="text" inputmode="numeric" autocomplete="off" spellcheck="false">
+                  <button type="button" class="btn btn-small btn-ghost" data-el="use-suggested" hidden></button>
+                </div>
+                <p class="field-hint" data-el="vmid-hint">VMs and containers share IDs on a Proxmox host.</p>
+              </div>
+            </div>
+
+            <div class="conflict-box" data-el="conflict" hidden>
+              <p class="conflict-title" data-el="conflict-title"></p>
+              <p class="conflict-text" data-el="conflict-text"></p>
+            </div>
+
+            <div class="storage-block">
+              <h3>Target disk and network</h3>
+              <div class="field">
+                <label for="target-storage">Disk storage on target</label>
+                <select id="target-storage" data-el="target-storage"></select>
+                <p class="field-hint">All disks of the guest go to this storage on the target node.</p>
+              </div>
+              <div class="field">
+                <label for="target-bridge">Network bridge on target</label>
+                <select id="target-bridge" data-el="target-bridge"></select>
+                <p class="field-hint" data-el="bridge-hint">All network cards of the guest connect to this bridge.</p>
+              </div>
+            </div>
+
+            <fieldset class="options-block">
+              <legend>After the move</legend>
+              <label class="check">
+                <input type="checkbox" data-el="start-after" checked>
+                <span><strong>Start the guest on the target</strong><small>When off, a running guest is shut down first and stays stopped on the target.</small></span>
+              </label>
+              <label class="check">
+                <input type="checkbox" data-el="delete-source">
+                <span><strong>Delete the source guest after success</strong><small>Proxmox removes the source guest and its disks after a successful migration. Leave off to keep a stopped copy on the source.</small></span>
+              </label>
+            </fieldset>
+
+            <section class="preflight" aria-labelledby="preflight-heading" aria-live="polite">
+              <div class="preflight-head">
+                <h2 id="preflight-heading">Before you move</h2>
+                <span class="preflight-state" data-el="preflight-state">Choose a guest</span>
+              </div>
+              <div class="preflight-body" data-el="preflight-body">
+                <p class="muted">Select a guest and a target node to run the checks.</p>
+              </div>
+            </section>
+
+            <div class="action-row">
+              <p class="action-note" data-el="action-note">Select a guest from the list to begin.</p>
+              <button type="button" class="btn btn-primary btn-large" data-el="open-confirm" disabled>Choose a guest</button>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ============================== STEP 3: JOB ============================== -->
+      <section id="view-job" class="view" aria-labelledby="job-title" hidden>
+        <header class="job-head">
+          <div>
+            <h1 id="job-title" data-el="job-title">Moving guest</h1>
+            <p class="job-sub" data-el="job-sub"></p>
+            <p class="poll-warning" data-el="poll-warning" role="status" hidden>Lost contact with the local PveMigrate server. Retrying…</p>
+          </div>
+          <div class="job-status" data-el="job-status" role="status" aria-live="polite">Running</div>
+        </header>
+
+        <div class="job-banner success-banner" data-el="job-success" hidden>
+          <span class="banner-mark" aria-hidden="true">✓</span>
+          <div class="banner-copy">
+            <h2 data-el="success-title" tabindex="-1"></h2>
+            <p data-el="success-message"></p>
+            <div class="job-warnings" data-el="job-warnings" hidden></div>
+          </div>
+        </div>
+
+        <div class="job-banner error-banner" data-el="job-error" role="alert" hidden>
+          <div class="error-banner-head">
+            <span class="banner-mark" aria-hidden="true">!</span>
+            <div>
+              <h2 data-el="error-title" tabindex="-1"></h2>
+              <p data-el="error-message"></p>
+            </div>
+          </div>
+          <div class="hint-box" data-el="error-hint-box">
+            <strong>What to try</strong>
+            <p data-el="error-hint"></p>
+          </div>
+          <ul class="error-notes" data-el="error-notes" hidden></ul>
+          <div class="banner-actions">
+            <button type="button" class="btn btn-ink" data-el="error-back">Back to setup</button>
+          </div>
+        </div>
+
+        <div class="job-layout">
+          <section class="panel steps-panel" aria-labelledby="steps-heading">
+            <div class="panel-head">
+              <div>
+                <h2 id="steps-heading">Steps</h2>
+                <p class="panel-sub" data-el="elapsed">Elapsed 0s</p>
+              </div>
+            </div>
+            <ol class="task-steps" data-el="steps-list"></ol>
+
+            <div class="success-actions" data-el="success-actions" hidden>
+              <button type="button" class="btn btn-primary" data-el="move-another">Move another guest</button>
+              <button type="button" class="btn btn-ghost" data-el="success-setup">Back to setup</button>
+            </div>
+          </section>
+
+          <section class="log-panel" aria-labelledby="log-heading">
+            <div class="log-head">
+              <h2 id="log-heading">Live log</h2>
+              <span data-el="log-count">0 lines</span>
+            </div>
+            <div class="log-scroll" data-el="log-scroll" tabindex="0" role="log" aria-label="Move log">
+              <ol class="log-lines" data-el="log-lines"></ol>
+            </div>
+            <p class="log-note" data-el="log-note">Proxmox task output and PveMigrate steps appear here.</p>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <span>Credentials stay in memory and are cleared when you close this tab.</span>
+      <span>After a successful move, Proxmox keeps the source guest stopped unless you delete it.</span>
+    </footer>
+  </div>
+
+  <div class="modal-backdrop" data-el="modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1" data-el="modal-box">
+      <h2 id="modal-title" data-el="modal-title"></h2>
+      <ul class="modal-list" data-el="modal-list"></ul>
+      <div class="inline-error modal-error" data-el="modal-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-el="modal-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" data-el="modal-confirm">Start move</button>
+      </div>
+    </div>
+  </div>
+
+  <noscript>
+    <div class="noscript">PveMigrate needs JavaScript to run its web interface. Enable JavaScript in your browser and reload this page.</div>
+  </noscript>
+</body>
+</html>
